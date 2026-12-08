@@ -36,5 +36,5 @@ if (-not (Test-Path -LiteralPath $model)) {
     Move-Item -LiteralPath "$model.part" -Destination $model
 }
 $env:PATH = "$runtime;$env:PATH"
-& $server.FullName -m $model -ngl all -c 32768 -np 1 --host 127.0.0.1 --port 8081
+& $server.FullName -m $model -ngl all -c 32768 -np 1 --host 127.0.0.1 --port 8083
 exit $LASTEXITCODE

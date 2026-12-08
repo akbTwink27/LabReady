@@ -1,0 +1,153 @@
+diff --git a/ui/apps/chat/src/lib/constants/routes.constants.ts b/ui/apps/chat/src/lib/constants/routes.constants.ts
+--- a/ui/apps/chat/src/lib/constants/routes.constants.ts
++++ b/ui/apps/chat/src/lib/constants/routes.constants.ts
+@@ -18,6 +18,7 @@
+ export const ROUTES = {
+ 	/** A conversation. */
+ 	CHAT: '/(chat)/chat/[id]',
++	LABS: '/labs',
+ 	/** Models manager. */
+ 	MODELS: '/models',
+ 	/** Search — mobile-only full-page conversation search. */
+diff --git a/ui/apps/chat/src/lib/constants/ui.constants.ts b/ui/apps/chat/src/lib/constants/ui.constants.ts
+--- a/ui/apps/chat/src/lib/constants/ui.constants.ts
++++ b/ui/apps/chat/src/lib/constants/ui.constants.ts
+@@ -7,12 +7,14 @@
+ } from './keyboard-shortcuts.constants';
+ import { ROUTES } from './routes.constants';
+ import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
++import ClipboardCheck from '@lucide/svelte/icons/clipboard-check';
+ import Plus from '@lucide/svelte/icons/plus';
+ import Search from '@lucide/svelte/icons/search';
+ import Settings from '@lucide/svelte/icons/settings';
+ import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
+ import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
+ import type { DesktopIconStripItem } from '#lib/types/index.ts';
++import { resolve } from '$app/paths';
+ 
+ export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
+ 
+@@ -162,6 +164,13 @@
+ /** Max height for tool-result code blocks (json / source / diff / streaming code). */
+ export const MAX_HEIGHT_CODE_BLOCK = '22rem';
+ 
++export const LABS_SIDEBAR_ITEM: DesktopIconStripItem = {
++	activeRoutePrefix: ROUTES.LABS,
++	icon: ClipboardCheck,
++	route: resolve(ROUTES.LABS),
++	tooltip: 'Проверка лабораторных'
++};
++
+ /**
+  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
+  * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
+@@ -174,6 +183,7 @@
+ 		keys: SHORTCUT_NEW_CHAT,
+ 		tooltip: 'New'
+ 	},
++	LABS_SIDEBAR_ITEM,
+ 	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' },
+ 	{
+ 		action: SidebarAction.MANAGE_MODELS,
+diff --git a/ui/apps/chat/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte b/ui/apps/chat/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte
+--- a/ui/apps/chat/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte
++++ b/ui/apps/chat/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte
+@@ -20,6 +20,7 @@
+ 		SidebarNavigationConversationList
+ 	} from '#lib/components/app/index.ts';
+ 	import {
++		LABS_SIDEBAR_ITEM,
+ 		ROUTES,
+ 		SETTINGS_SECTION_SLUGS,
+ 		SIDEBAR_COLLAPSE_WIDTH,
+@@ -750,32 +751,39 @@
+ 				     corner, New chat to the right; on a wider screen those actions sit at the top of the
+ 				     sidebar with the rest -->
+ 				{#if isOnMobile}
+-					<div class="flex shrink-0 items-center justify-between px-2 pb-safe-3">
+-						<ActionIcon
+-							ariaLabel={SIDEBAR_KEYS_TEXT.SETTINGS}
+-							class="matte-key size-12 rounded-full! bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!"
+-							icon={Settings}
+-							iconSize="size-5"
+-							onclick={() => {
+-								hapticTap();
+-								handleSidebarAction(SidebarAction.SETTINGS);
+-							}}
+-							size="lg"
++					<div class="flex shrink-0 flex-col gap-2">
++						<SidebarNavigationActions
++							class="px-2"
++							items={[LABS_SIDEBAR_ITEM]}
++							onNavigate={navigateBehind}
+ 						/>
+-
+-						<!-- the sidebar's main action, so the one primary key on it -->
+-						<Button
+-							class="h-12 rounded-(--chat-form-single-row-radius) text-body"
+-							onclick={() => {
+-								hapticTap();
+-								handleSidebarAction(SidebarAction.NEW_CHAT);
+-							}}
+-							size="lg"
+-						>
+-							<SquarePen class="size-icon-md" />
+-
+-							{SIDEBAR_KEYS_TEXT.NEW_CHAT}
+-						</Button>
++						<div class="flex items-center justify-between px-2 pb-safe-3">
++							<ActionIcon
++								ariaLabel={SIDEBAR_KEYS_TEXT.SETTINGS}
++								class="matte-key size-12 rounded-full! bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!"
++								icon={Settings}
++								iconSize="size-5"
++								onclick={() => {
++									hapticTap();
++									handleSidebarAction(SidebarAction.SETTINGS);
++								}}
++								size="lg"
++							/>
++
++							<!-- the sidebar's main action, so the one primary key on it -->
++							<Button
++								class="h-12 rounded-(--chat-form-single-row-radius) text-body"
++								onclick={() => {
++									hapticTap();
++									handleSidebarAction(SidebarAction.NEW_CHAT);
++								}}
++								size="lg"
++							>
++								<SquarePen class="size-icon-md" />
++
++								{SIDEBAR_KEYS_TEXT.NEW_CHAT}
++							</Button>
++						</div>
+ 					</div>
+ 				{/if}
+ 			</div>
+diff --git a/ui/apps/chat/vite.config.ts b/ui/apps/chat/vite.config.ts
+--- a/ui/apps/chat/vite.config.ts
++++ b/ui/apps/chat/vite.config.ts
+@@ -52,7 +52,7 @@
+ 
+ export default defineConfig(({ command, mode }) => {
+ 	const env = loadEnv(mode, process.cwd(), 'VITE_PUBLIC_');
+-	const SERVER_ORIGIN = env.VITE_PUBLIC_SERVER_ORIGIN || 'http://localhost:9931';
++	const SERVER_ORIGIN = env.VITE_PUBLIC_SERVER_ORIGIN || 'http://127.0.0.1:8083';
+ 	// A build has sharing to Hugging Face only when asked for: VITE_PUBLIC_HUGGING_FACE=true. The
+ 	// dev server, the tests and Storybook have it unless told otherwise (=false).
+ 	const huggingFace = env.VITE_PUBLIC_HUGGING_FACE
+@@ -161,12 +161,11 @@
+ 				'Cross-Origin-Opener-Policy': 'same-origin'
+ 			},
+ 			proxy: {
+-				'/cors-proxy': toServer(),
++				'^/api/labs(?:[/?]|$)': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+ 				'/models': toServer(),
+ 				'/props': toServer(),
+ 				'/slots': toServer(),
+ 				'/tokenize': toServer(),
+-				'/tools': toServer(),
+ 				// ws: realtime transcription (/v1/realtime) is a WebSocket
+ 				'/v1': toServer(true)
+ 			}
