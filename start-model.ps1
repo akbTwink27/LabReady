@@ -5,7 +5,16 @@ New-Item -ItemType Directory -Force -Path $runtime, $models | Out-Null
 
 $server = Get-ChildItem $runtime -Recurse -Filter llama-server.exe | Select-Object -First 1
 if (-not $server) {
-    $release = Invoke-RestMethod 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest'
+    $releasesApi = 'https://api.github.com/repos/ggml-org/llama.cpp/releases'
+    $release = Invoke-RestMethod "$releasesApi/latest"
+    $pointer = $release.assets | Where-Object name -EQ 'nightly-tag.txt'
+    if ($pointer) {
+        $tagText = curl.exe --fail --silent --show-error --location --retry 3 $pointer.browser_download_url
+        if ($LASTEXITCODE) { throw 'Could not download nightly-tag.txt.' }
+        $tag = ([string]$tagText).Trim()
+        if ($tag -notmatch '^b\d+$') { throw "Unexpected llama.cpp build tag: $tag" }
+        $release = Invoke-RestMethod "$releasesApi/tags/$tag"
+    }
     $build = $release.assets | Where-Object name -Match '^llama-.*-bin-win-cuda-12[.0-9]*-x64\.zip$' | Select-Object -First 1
     $dll = $release.assets | Where-Object name -Match '^cudart-llama-bin-win-cuda-12[.0-9]*-x64\.zip$' | Select-Object -First 1
     if (-not ($build -and $dll)) { throw 'Windows CUDA 12 assets missing from release.' }
