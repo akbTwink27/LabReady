@@ -142,7 +142,7 @@ diff --git a/ui/apps/chat/vite.config.ts b/ui/apps/chat/vite.config.ts
  			},
  			proxy: {
 -				'/cors-proxy': toServer(),
-+				'^/api/labs(?:[/?]|$)': { target: 'http://127.0.0.1:8000', changeOrigin: true },
++				'^/api/labs(?:[/?]|$)': { target: env.VITE_PUBLIC_LABS_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
  				'/models': toServer(),
  				'/props': toServer(),
  				'/slots': toServer(),

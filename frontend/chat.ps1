@@ -36,7 +36,7 @@ try {
         throw 'Run .\frontend\chat.ps1 setup first.'
     }
 
-    foreach ($patchName in @('labready.patch')) {
+    foreach ($patchName in @('labready.patch', 'labs-drop.patch')) {
         $patch = Join-Path $PSScriptRoot $patchName
         git -c core.autocrlf=false apply --reverse --check --directory=frontend/.upstream $patch 2>$null
         if ($LASTEXITCODE) {

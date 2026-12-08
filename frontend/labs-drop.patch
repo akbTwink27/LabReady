@@ -1,0 +1,32 @@
+diff --git a/ui/apps/chat/src/routes/+layout.svelte b/ui/apps/chat/src/routes/+layout.svelte
+--- a/ui/apps/chat/src/routes/+layout.svelte
++++ b/ui/apps/chat/src/routes/+layout.svelte
+@@ -167,8 +167,12 @@
+ 		uiStore.rememberModelsReturnRoute();
+ 	});
+ 
+-	// Global drag-and-drop import (works on any route)
+ 	const dropImport = useDropImport();
++	const isLabsPage = $derived(page.route.id === ROUTES.LABS);
++
++	function preventDropNavigation(event: DragEvent) {
++		event.preventDefault();
++	}
+ 
+ 	// Global keyboard shortcuts
+ 	const { handleKeydown } = useKeyboardShortcuts({
+@@ -357,10 +361,10 @@
+ 
+ <svelte:window bind:innerHeight bind:innerWidth onkeydown={handleKeydown} />
+ <svelte:document
+-	ondragenter={dropImport.dragHandlers.dragenter}
+-	ondragleave={dropImport.dragHandlers.dragleave}
+-	ondragover={dropImport.dragHandlers.dragover}
+-	ondrop={dropImport.dragHandlers.drop}
++	ondragenter={isLabsPage ? undefined : dropImport.dragHandlers.dragenter}
++	ondragleave={isLabsPage ? undefined : dropImport.dragHandlers.dragleave}
++	ondragover={isLabsPage ? preventDropNavigation : dropImport.dragHandlers.dragover}
++	ondrop={isLabsPage ? preventDropNavigation : dropImport.dragHandlers.drop}
+ 	onvisibilitychange={handleVisibilityChange}
+ />
+ 
