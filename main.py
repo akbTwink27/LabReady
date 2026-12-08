@@ -9,6 +9,8 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
+from labs import router as labs_router
+
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend/.upstream/ui/apps/chat/dist"
 MODEL_SERVER = "http://127.0.0.1:8083"
 CHAT_ROUTES = {
@@ -37,6 +39,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Local LLM Lab", lifespan=lifespan)
+app.include_router(labs_router)
 
 
 @app.get("/health")
