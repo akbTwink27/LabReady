@@ -1,5 +1,7 @@
+import os
+from asyncio import CancelledError, create_task
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import httpx
@@ -7,11 +9,15 @@ from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.types import Scope
 
-from labs import router as labs_router
+from labs import FIXTURES_ENABLED, router as labs_router
+from labs_catalog import editor_router
+from labs_runs import RunStore, process_queue
 
-FRONTEND_DIR = Path(__file__).resolve().parent / "frontend/.upstream/ui/apps/chat/dist"
+PROJECT_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = PROJECT_DIR / "frontend/.upstream/ui/apps/chat/dist"
 MODEL_SERVER = "http://127.0.0.1:8083"
 CHAT_ROUTES = {
     "/props": ["GET"],
@@ -35,11 +41,33 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         base_url=MODEL_SERVER, timeout=httpx.Timeout(120, connect=5), trust_env=False
     ) as client:
         app.state.model_client = client
-        yield
+        if FIXTURES_ENABLED:
+            yield
+            return
+
+        from labs_evaluator import EvaluationUnavailable, evaluate
+
+        data_dir = Path(os.environ.get("LABREADY_DATA_DIR") or PROJECT_DIR / ".labready-data")
+        store = RunStore(data_dir)
+        await run_in_threadpool(store.recover)
+        app.state.run_store = store
+
+        async with httpx.AsyncClient(
+            base_url=MODEL_SERVER, timeout=httpx.Timeout(120, connect=5), trust_env=False
+        ) as evaluation_client:
+            worker = create_task(process_queue(store, evaluation_client, evaluate, EvaluationUnavailable))
+            store.work_available.set()
+            try:
+                yield
+            finally:
+                worker.cancel()
+                with suppress(CancelledError):
+                    await worker
 
 
 app = FastAPI(title="Local LLM Lab", lifespan=lifespan)
 app.include_router(labs_router)
+app.include_router(editor_router)
 
 
 @app.get("/health")

@@ -1,26 +1,33 @@
+import errno
 import json
 import os
+import shutil
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from hashlib import file_digest, sha256
 from pathlib import PurePath
+from tempfile import gettempdir
 from typing import Annotated
 from uuid import uuid4
 
 from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from labs_catalog import PROMPT_VERSION, get_catalog, get_rubric
+from labs_runs import InsufficientSpace, RunConflict, RunNotFound
+
 router = APIRouter(prefix="/api/labs")
 FIXTURES_ENABLED = os.getenv("LABREADY_DEV_FIXTURES") == "1"
+MAX_SUBMISSIONS = 30
 MAX_FILES = 4
 MAX_FILE_BYTES = 10 * 1024 * 1024
-MAX_REQUEST_BYTES = MAX_FILES * MAX_FILE_BYTES + 64 * 1024
-MAX_MANIFEST_BYTES = 4096
+MAX_MANIFEST_BYTES = 32 * 1024
 MAX_FIXTURE_RUNS = 256
 
 UPLOAD_TYPES = [
@@ -32,49 +39,6 @@ EXTENSION_TYPES = {
     for upload_type in UPLOAD_TYPES
     for extension in upload_type["extensions"]
 }
-
-VARIANTS = [
-    {"id": "clients-orders", "title": "Вариант 1 · Клиенты и заказы"},
-    {"id": "products-sales", "title": "Вариант 2 · Товары и продажи"},
-]
-CRITERIA_VERSION = {
-    "id": "demo-v1",
-    "title": "Демонстрационные критерии · версия 1",
-    "variants": {
-        "clients-orders": [
-            {
-                "id": "keep-clients",
-                "title": "Вывести всех клиентов",
-                "description": "Сохранить клиентов без заказов через LEFT JOIN или эквивалентный запрос.",
-            },
-            {
-                "id": "show-orders",
-                "title": "Связать заказы с клиентами",
-                "description": "Соединять таблицы по client_id. Для клиента без заказов поля заказа содержат NULL.",
-            },
-        ],
-        "products-sales": [
-            {
-                "id": "keep-products",
-                "title": "Вывести все товары",
-                "description": "Сохранить товары без продаж через LEFT JOIN или эквивалентный запрос.",
-            },
-            {
-                "id": "count-sales",
-                "title": "Подсчитать количество продаж каждого товара",
-                "description": "Сгруппировать по товару и считать идентификаторы продаж. Для товара без продаж вернуть 0.",
-            },
-        ],
-    },
-}
-ASSIGNMENT = {
-    "id": "sql-joins",
-    "title": "SQL. Соединения таблиц",
-    "source": "Учебный пример из README LabReady. Критерии ожидают согласования с преподавателем.",
-    "variants": VARIANTS,
-    "criteriaVersions": [CRITERIA_VERSION],
-}
-
 FIXTURE_MESSAGES = {
     "ready": "Все обязательные критерии выполнены.",
     "revise": "Проверьте, что запрос сохраняет строки, для которых нет совпадений во второй таблице.",
@@ -89,7 +53,8 @@ class SubmissionManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     variant_id: Identifier = Field(alias="variantId")
-    file_keys: list[Identifier] = Field(alias="fileKeys", min_length=1, max_length=MAX_FILES)
+    file_keys: list[Identifier] = Field(alias="fileKeys", max_length=MAX_SUBMISSIONS * MAX_FILES)
+    label: str | None = Field(default=None, max_length=120)
 
 
 class RunManifest(BaseModel):
@@ -97,52 +62,110 @@ class RunManifest(BaseModel):
 
     assignment_id: Identifier = Field(alias="assignmentId")
     criteria_version_id: Identifier = Field(alias="criteriaVersionId")
-    submissions: list[SubmissionManifest] = Field(min_length=1, max_length=1)
+    submissions: list[SubmissionManifest] = Field(min_length=1, max_length=MAX_SUBMISSIONS)
+
+
+def request_limit(max_submissions: int) -> int:
+    return max_submissions * MAX_FILES * MAX_FILE_BYTES + 512 * 1024
 
 
 @router.get("/assignments")
 def assignments() -> dict:
+    max_submissions = 1 if FIXTURES_ENABLED else MAX_SUBMISSIONS
     return {
-        "assignments": [ASSIGNMENT],
+        "assignments": get_catalog(),
         "upload": {
             "maxFiles": MAX_FILES,
             "maxFileBytes": MAX_FILE_BYTES,
+            "maxSubmissions": max_submissions,
+            "maxRequestBytes": request_limit(max_submissions),
             "types": UPLOAD_TYPES,
         },
         "fixturesEnabled": FIXTURES_ENABLED,
+        "runsEnabled": not FIXTURES_ENABLED,
     }
+
+
+class InvalidSubmission(Exception):
+    def __init__(self, detail: str, issues: list[dict], status_code: int = 422):
+        self.detail = detail
+        self.issues = issues
+        self.status_code = status_code
+
+    def as_response(self) -> JSONResponse:
+        return JSONResponse(
+            {"detail": self.detail, "code": "invalid_submission", "issues": self.issues},
+            status_code=self.status_code,
+        )
+
+
+def issue(message: str, submission_index: int | None = None, file_key: str | None = None) -> dict:
+    return {"submissionIndex": submission_index, "fileKey": file_key, "message": message}
 
 
 class UploadTooLarge(MultiPartException):
     pass
 
 
-async def limited_body(request: Request) -> AsyncIterator[bytes]:
+def insufficient_space() -> HTTPException:
+    return HTTPException(507, "Недостаточно места для загрузки работ.")
+
+
+def disk_is_full(exc: OSError) -> bool:
+    return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in {39, 112}
+
+
+async def limited_body(request: Request, limit: int, free_bytes: int) -> AsyncIterator[bytes]:
     size = 0
     async with aclosing(request.stream()) as stream:
         async for chunk in stream:
             size += len(chunk)
-            if size > MAX_REQUEST_BYTES:
+            if size > limit:
                 raise UploadTooLarge("Слишком большой объём загрузки.")
+            if size > free_bytes:
+                raise insufficient_space()
             yield chunk
 
 
 @asynccontextmanager
-async def upload_form(request: Request) -> AsyncIterator[FormData]:
+async def upload_form(
+    request: Request,
+    *,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    max_fields: int = 1,
+) -> AsyncIterator[FormData]:
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media_type != "multipart/form-data":
         raise HTTPException(415, "Ожидается загрузка файлов в формате multipart/form-data.")
 
-    async with aclosing(limited_body(request)) as body:
+    max_submissions = 1 if FIXTURES_ENABLED else MAX_SUBMISSIONS
+    limit = max_bytes if max_bytes is not None else request_limit(max_submissions)
+    if max_files is None:
+        max_files = max_submissions * MAX_FILES
+    free_bytes = shutil.disk_usage(gettempdir()).free
+    length = request.headers.get("content-length", "")
+    if length.isascii() and len(length) <= 20 and length.isdecimal():
+        size = int(length)
+        if size > limit:
+            raise HTTPException(413, "Слишком большой объём загрузки.")
+        if size > free_bytes:
+            raise insufficient_space()
+
+    async with aclosing(limited_body(request, limit, free_bytes)) as body:
         try:
             form = await MultiPartParser(
-                request.headers, body, max_files=MAX_FILES, max_fields=1,
+                request.headers, body, max_files=max_files, max_fields=max_fields,
                 max_part_size=MAX_MANIFEST_BYTES,
             ).parse()
         except UploadTooLarge as exc:
             raise HTTPException(413, exc.message) from exc
         except MultiPartException as exc:
             raise HTTPException(400, "Не удалось прочитать данные загрузки.") from exc
+        except OSError as exc:
+            if disk_is_full(exc):
+                raise insufficient_space() from exc
+            raise
 
     try:
         yield form
@@ -158,66 +181,105 @@ def read_manifest(form: FormData) -> RunManifest:
     try:
         return RunManifest.model_validate_json(manifests[0])
     except ValidationError as exc:
-        raise HTTPException(422, "Проверьте описание сдачи и приложенных файлов.") from exc
+        issues = []
+        for problem in exc.errors(include_input=False, include_context=False):
+            location = problem["loc"]
+            index = (
+                location[1] if len(location) >= 2
+                and location[0] == "submissions" and isinstance(location[1], int)
+                else None
+            )
+            issues.append(issue("Проверьте поля и формат описания сдачи.", index))
+        raise InvalidSubmission("Проверьте описание сдач.", issues) from exc
 
 
-def validate_submission(form: FormData, manifest: RunManifest) -> dict[str, UploadFile]:
-    submission = manifest.submissions[0]
-    if manifest.assignment_id != ASSIGNMENT["id"]:
-        raise HTTPException(422, "Выберите лабораторную из списка.")
-    if manifest.criteria_version_id != CRITERIA_VERSION["id"]:
-        raise HTTPException(422, "Выберите доступную версию критериев.")
-    if submission.variant_id not in CRITERIA_VERSION["variants"]:
-        raise HTTPException(422, "Выберите доступный вариант.")
+def validate_submissions(form: FormData, manifest: RunManifest, rubric: dict) -> list[dict]:
+    issues = []
+    used_keys = set()
+    submissions = []
+    over_limit = False
 
-    files: dict[str, UploadFile] = {}
-    file_types: set[str] = set()
-    for key, file in form.multi_items():
-        if key == "manifest":
-            continue
-        if key in files or not isinstance(file, UploadFile) or not file.filename:
-            raise HTTPException(422, "Загрузите по одному файлу для каждого поля сдачи.")
+    for index, submission in enumerate(manifest.submissions):
+        if submission.variant_id not in rubric["variants"]:
+            issues.append(issue("Выберите доступный вариант.", index))
+        if len(submission.file_keys) > MAX_FILES:
+            issues.append(issue(f"Можно приложить до {MAX_FILES} файлов к одной сдаче.", index))
 
-        file_type = EXTENSION_TYPES.get(PurePath(file.filename).suffix.lower())
-        if file_type is None:
-            raise HTTPException(422, f"Неподдерживаемый формат файла «{file.filename}».")
-        if not file.size:
-            raise HTTPException(422, f"Файл «{file.filename}» пуст.")
-        if file.size > MAX_FILE_BYTES:
-            raise HTTPException(413, f"Файл «{file.filename}» превышает допустимый размер.")
+        files = []
+        file_types = set()
+        for key in submission.file_keys:
+            if key in used_keys:
+                issues.append(issue("Файл должен принадлежать только одной сдаче.", index, key))
+                continue
+            used_keys.add(key)
 
-        file_types.add(file_type)
-        files[key] = file
+            parts = form.getlist(key) if key != "manifest" else []
+            if len(parts) != 1 or not isinstance(parts[0], UploadFile) or not parts[0].filename:
+                issues.append(issue("Добавьте один файл для этого поля сдачи.", index, key))
+                continue
 
-    unique_keys = set(submission.file_keys)
-    if len(unique_keys) != len(submission.file_keys) or unique_keys != set(files):
-        raise HTTPException(422, "В описании должны быть перечислены все приложенные файлы.")
-    for upload_type in UPLOAD_TYPES:
-        if upload_type["required"] and upload_type["id"] not in file_types:
-            raise HTTPException(422, f"Добавьте обязательный файл «{upload_type['label']}».")
-    return files
+            uploaded = parts[0]
+            filename = uploaded.filename
+            kind = EXTENSION_TYPES.get(PurePath(filename).suffix.lower())
+            if kind is None:
+                issues.append(issue(f"Неподдерживаемый формат файла «{filename}».", index, key))
+            elif not uploaded.size:
+                issues.append(issue(f"Файл «{filename}» пуст.", index, key))
+            elif uploaded.size > MAX_FILE_BYTES:
+                issues.append(issue(f"Файл «{filename}» превышает допустимый размер.", index, key))
+                over_limit = True
+            else:
+                file_types.add(kind)
+                files.append((uploaded, kind))
+
+        for upload_type in UPLOAD_TYPES:
+            if upload_type["required"] and upload_type["id"] not in file_types:
+                issues.append(issue(f"Добавьте обязательный файл «{upload_type['label']}».", index))
+        submissions.append({
+            "variantId": submission.variant_id,
+            "label": (submission.label or "").strip() or None,
+            "files": files,
+        })
+
+    for key in form.keys():
+        if key != "manifest" and key not in used_keys:
+            issues.append(issue("Файл отсутствует в описании сдач.", file_key=key))
+
+    if issues:
+        raise InvalidSubmission(issues[0]["message"], issues, 413 if over_limit else 422)
+    return submissions
 
 
-async def run_fixture(request: Request) -> dict[str, str]:
+def idempotency_key(request: Request) -> str:
     key = request.headers.get("idempotency-key", "").strip()
     if not key or len(key) > 128:
         raise HTTPException(400, "Передайте Idempotency-Key длиной до 128 символов.")
+    return key
+
+
+async def run_fixture(request: Request):
+    key = idempotency_key(request)
     scenario = request.headers.get("x-labready-test-scenario", "ready")
     if scenario != "error" and scenario not in FIXTURE_MESSAGES:
         raise HTTPException(422, "Выберите доступный тестовый сценарий.")
 
-    async with upload_form(request) as form:
-        manifest = read_manifest(form)
-        files = validate_submission(form, manifest)
-        metadata = []
-        for field in sorted(files):
-            upload = files[field]
-            digest = await run_in_threadpool(file_digest, upload.file, "sha256")
-            metadata.append((field, upload.filename, digest.hexdigest()))
+    try:
+        async with upload_form(request) as form:
+            manifest = read_manifest(form)
+            if len(manifest.submissions) != 1:
+                raise HTTPException(422, "Для тестового сценария добавьте одну сдачу.")
+            rubric = get_rubric(manifest.assignment_id, manifest.criteria_version_id, [])
+            (submission,) = validate_submissions(form, manifest, rubric)
+            metadata = []
+            for upload, _kind in submission["files"]:
+                digest = await run_in_threadpool(file_digest, upload.file, "sha256")
+                metadata.append((upload.filename, digest.hexdigest()))
+    except InvalidSubmission as exc:
+        return exc.as_response()
 
     fingerprint = sha256(json.dumps([
         scenario, manifest.assignment_id, manifest.criteria_version_id,
-        manifest.submissions[0].variant_id, metadata,
+        submission["variantId"], sorted(metadata),
     ]).encode()).hexdigest()
     cached = FIXTURE_RUNS.get(key)
     if cached is not None:
@@ -240,5 +302,81 @@ async def run_fixture(request: Request) -> dict[str, str]:
     return result
 
 
+async def create_run(request: Request):
+    if "x-labready-test-scenario" in request.headers:
+        raise HTTPException(400, "Тестовый сценарий доступен только в режиме разработки.")
+
+    key = idempotency_key(request)
+    store = request.app.state.run_store
+    try:
+        async with upload_form(request) as form:
+            manifest = read_manifest(form)
+            rubric = get_rubric(manifest.assignment_id, manifest.criteria_version_id, [])
+            submissions = validate_submissions(form, manifest, rubric)
+            rubric["variants"] = {
+                variant_id: rubric["variants"][variant_id]
+                for variant_id in {submission["variantId"] for submission in submissions}
+            }
+            result = await run_in_threadpool(store.submit, key, rubric, PROMPT_VERSION, submissions)
+            store.work_available.set()
+        return result
+    except InvalidSubmission as exc:
+        return exc.as_response()
+    except RunConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except InsufficientSpace as exc:
+        raise insufficient_space() from exc
+    except OSError as exc:
+        if disk_is_full(exc):
+            raise insufficient_space() from exc
+        raise
+
+
+def not_found() -> HTTPException:
+    return HTTPException(404, "Запуск или сдача не найдены.")
+
+
+@router.get("/runs")
+def list_runs(request: Request) -> dict:
+    return {"runs": [] if FIXTURES_ENABLED else request.app.state.run_store.list_runs()}
+
+
+@router.get("/runs/{run_id}")
+def get_run(request: Request, run_id: str) -> dict:
+    if FIXTURES_ENABLED:
+        raise not_found()
+    try:
+        return request.app.state.run_store.get_run(run_id)
+    except RunNotFound as exc:
+        raise not_found() from exc
+
+
+@router.get("/runs/{run_id}/submissions/{submission_id}")
+def get_submission(request: Request, run_id: str, submission_id: str) -> dict:
+    if FIXTURES_ENABLED:
+        raise not_found()
+    try:
+        return request.app.state.run_store.get_submission(run_id, submission_id)
+    except RunNotFound as exc:
+        raise not_found() from exc
+
+
+@router.post("/runs/{run_id}/submissions/{submission_id}/retry", status_code=202)
+async def retry_submission(request: Request, run_id: str, submission_id: str) -> dict:
+    if FIXTURES_ENABLED:
+        raise HTTPException(409, "Повтор сохранённой сдачи доступен в обычном режиме.")
+    store = request.app.state.run_store
+    try:
+        result = await run_in_threadpool(store.retry, run_id, submission_id, idempotency_key(request))
+    except RunNotFound as exc:
+        raise not_found() from exc
+    except RunConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    store.work_available.set()
+    return result
+
+
 if FIXTURES_ENABLED:
     router.add_api_route("/runs", run_fixture, methods=["POST"], status_code=201)
+else:
+    router.add_api_route("/runs", create_run, methods=["POST"], status_code=202)

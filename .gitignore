@@ -4,3 +4,4 @@ __pycache__/
 runtime/
 models/
 /frontend/.upstream/
+/.labready-data/
