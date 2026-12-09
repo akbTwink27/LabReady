@@ -8,13 +8,17 @@ export interface UploadType {
 export interface UploadPolicy {
 	maxFiles: number;
 	maxFileBytes: number;
+	maxSubmissions?: number;
+	maxRequestBytes?: number;
 	types: UploadType[];
 }
 
-interface Criterion {
+export interface Requirement {
 	id: string;
 	title: string;
 	description: string;
+	reference?: string;
+	required?: boolean;
 }
 
 export interface Assignment {
@@ -22,13 +26,19 @@ export interface Assignment {
 	title: string;
 	source: string;
 	variants: { id: string; title: string }[];
-	criteriaVersions: { id: string; title: string; variants: Record<string, Criterion[]> }[];
+	criteriaVersions: {
+		id: string;
+		title: string;
+		approved?: boolean;
+		variants: Record<string, Requirement[]>;
+	}[];
 }
 
 export interface Catalog {
 	assignments: Assignment[];
 	upload: UploadPolicy;
 	fixturesEnabled: boolean;
+	runsEnabled?: boolean;
 }
 
 export const VERDICT_LABELS = {
@@ -39,58 +49,246 @@ export const VERDICT_LABELS = {
 
 export const FIXTURES = { ...VERDICT_LABELS, error: 'Техническая ошибка' } as const;
 
-type Verdict = keyof typeof VERDICT_LABELS;
-export type Scenario = keyof typeof FIXTURES;
+export const STATUS_LABELS = {
+	queued: 'В очереди',
+	running: 'Проверяется',
+	completed: 'Завершено',
+	failed: 'Ошибка'
+} as const;
 
-interface RunRequest {
-	assignmentId: string;
-	criteriaVersionId: string;
-	variantId: string;
-	files: File[];
-	idempotencyKey: string;
-	scenario: Scenario;
+export const CRITERION_LABELS = {
+	passed: 'Выполнено',
+	failed: 'Доработать',
+	manual_review: 'Нужна ручная проверка'
+} as const;
+
+export type Verdict = keyof typeof VERDICT_LABELS;
+export type Scenario = keyof typeof FIXTURES;
+export type SubmissionStatus = keyof typeof STATUS_LABELS;
+
+export interface SubmissionIssue {
+	submissionIndex: number | null;
+	fileKey: string | null;
+	message: string;
 }
 
-interface RunResult {
+export class LabsApiError extends Error {
+	constructor(
+		message: string,
+		readonly status: number,
+		readonly issues: SubmissionIssue[] = []
+	) {
+		super(message);
+	}
+}
+
+export interface SubmissionInput {
+	variantId: string;
+	label?: string;
+	files: File[];
+}
+
+export interface RunRequest {
+	assignmentId: string;
+	criteriaVersionId: string;
+	submissions: SubmissionInput[];
+	idempotencyKey: string;
+}
+
+export interface AcceptedRun {
+	runId: string;
+	submissions: { submissionId: string; index: number }[];
+}
+
+export interface FixtureResult {
 	runId: string;
 	submissionId: string;
 	verdict: Verdict;
 	message: string;
 }
 
-export async function fetchCatalog(signal: AbortSignal): Promise<Catalog> {
-	const response = await fetch('/api/labs/assignments', { signal });
-	if (!response.ok) throw new Error('Не удалось загрузить список лабораторных. Повторите попытку.');
-	return response.json();
+export interface RunCounts {
+	total: number;
+	queued: number;
+	running: number;
+	completed: number;
+	failed: number;
 }
 
-export async function submitRun(request: RunRequest, signal: AbortSignal): Promise<RunResult> {
+export interface RunSummary {
+	runId: string;
+	assignmentId: string;
+	assignmentTitle: string;
+	criteriaVersionId: string;
+	createdAt: string;
+	counts: RunCounts;
+}
+
+interface SubmissionFile {
+	fileId: string;
+	fileName: string;
+	sizeBytes: number;
+	kind: string;
+}
+
+export interface SubmissionSummary {
+	submissionId: string;
+	index: number;
+	label: string | null;
+	variantId: string;
+	variantTitle: string;
+	status: SubmissionStatus;
+	stage: string;
+	attempt: number;
+	verdict: Verdict | null;
+	error: { code: string; message: string; retryable: boolean } | null;
+	files: SubmissionFile[];
+}
+
+export interface RunDetails extends RunSummary {
+	submissions: SubmissionSummary[];
+}
+
+export interface Evidence {
+	fileId: string;
+	fileName: string;
+	line?: number | null;
+	page?: number | null;
+	section?: string | null;
+	excerpt: string;
+}
+
+export interface CriterionResult {
+	id: string;
+	title: string;
+	description?: string;
+	reference?: string;
+	required?: boolean;
+	status: keyof typeof CRITERION_LABELS;
+	explanation: string;
+	recommendation?: string;
+	evidence: Evidence[];
+	evidenceReason?: string | null;
+}
+
+export interface SubmissionDetails extends SubmissionSummary {
+	runId: string;
+	assignmentId: string;
+	assignmentTitle: string;
+	criteriaVersionId: string;
+	model?: string | null;
+	promptVersion?: string | null;
+	message?: string | null;
+	criteria?: CriterionResult[] | null;
+	extractionIssues?: {
+		fileId: string;
+		fileName: string;
+		message: string;
+		code: string;
+		page?: number | null;
+	}[];
+}
+
+export const processed = (counts: RunCounts) => counts.completed + counts.failed;
+export const isActive = (status: SubmissionStatus) => status === 'queued' || status === 'running';
+
+export function submissionName(submission: SubmissionSummary): string {
+	return submission.label || `Сдача ${submission.index + 1}`;
+}
+
+export function submissionStage(submission: SubmissionSummary): string {
+	if (submission.status !== 'running') return STATUS_LABELS[submission.status];
+	if (submission.stage === 'extracting') return 'Читает файлы';
+	if (submission.stage === 'grading') return 'Оценивает критерии';
+	return STATUS_LABELS.running;
+}
+
+async function labsJson<T>(path: string, fallback: string, options: RequestInit): Promise<T> {
+	const response = await fetch('/api/labs' + path, { cache: 'no-store', ...options });
+	const data = await response.json().catch(() => null);
+	if (!response.ok || data === null) {
+		const detail = typeof data?.detail === 'string' ? data.detail : null;
+		throw new LabsApiError(
+			detail || fallback,
+			response.status,
+			Array.isArray(data?.issues) ? data.issues : []
+		);
+	}
+	return data as T;
+}
+
+export const fetchCatalog = (signal: AbortSignal) =>
+	labsJson<Catalog>('/assignments', 'Не удалось загрузить список лабораторных.', { signal });
+
+export const fetchRuns = async (signal: AbortSignal) =>
+	(
+		await labsJson<{ runs: RunSummary[] }>('/runs', 'Не удалось загрузить историю проверок.', {
+			signal
+		})
+	).runs;
+
+const runPath = (runId: string) => '/runs/' + encodeURIComponent(runId);
+const submissionPath = (runId: string, submissionId: string) =>
+	runPath(runId) + '/submissions/' + encodeURIComponent(submissionId);
+
+export const fetchRun = (runId: string, signal: AbortSignal) =>
+	labsJson<RunDetails>(runPath(runId), 'Не удалось загрузить проверку.', { signal });
+
+export const fetchSubmission = (runId: string, submissionId: string, signal: AbortSignal) =>
+	labsJson<SubmissionDetails>(submissionPath(runId, submissionId), 'Не удалось загрузить сдачу.', {
+		signal
+	});
+
+export const retrySubmission = (
+	runId: string,
+	submissionId: string,
+	key: string,
+	signal: AbortSignal
+) =>
+	labsJson<{ runId: string; submissionId: string; attempt: number }>(
+		submissionPath(runId, submissionId) + '/retry',
+		'Не удалось повторить проверку.',
+		{ method: 'POST', headers: { 'Idempotency-Key': key }, signal }
+	);
+
+function runBody(request: RunRequest): FormData {
 	const body = new FormData();
-	const fileKeys = request.files.map((_, index) => `file-${index + 1}`);
+	let nextKey = 1;
+	const submissions = request.submissions.map(({ variantId, label, files }) => ({
+		variantId,
+		...(label ? { label } : {}),
+		fileKeys: files.map((file) => {
+			const key = `file-${nextKey++}`;
+			body.append(key, file, file.name);
+			return key;
+		})
+	}));
 	body.append(
 		'manifest',
 		JSON.stringify({
 			assignmentId: request.assignmentId,
 			criteriaVersionId: request.criteriaVersionId,
-			submissions: [{ variantId: request.variantId, fileKeys }]
+			submissions
 		})
 	);
-	request.files.forEach((file, index) => body.append(fileKeys[index], file));
+	return body;
+}
 
-	const response = await fetch('/api/labs/runs', {
+export const submitRun = (request: RunRequest, signal: AbortSignal) =>
+	labsJson<AcceptedRun>('/runs', 'Не удалось отправить работу. Повторите попытку.', {
+		method: 'POST',
+		headers: { 'Idempotency-Key': request.idempotencyKey },
+		body: runBody(request),
+		signal
+	});
+
+export const submitFixture = (request: RunRequest, scenario: Scenario, signal: AbortSignal) =>
+	labsJson<FixtureResult>('/runs', 'Не удалось отправить тестовую работу.', {
 		method: 'POST',
 		headers: {
 			'Idempotency-Key': request.idempotencyKey,
-			'X-LabReady-Test-Scenario': request.scenario
+			'X-LabReady-Test-Scenario': scenario
 		},
-		body,
+		body: runBody(request),
 		signal
 	});
-	if (!response.ok) {
-		const error = await response.json().catch(() => null);
-		const detail = typeof error?.detail === 'string' ? error.detail : '';
-		throw new Error(detail || 'Не удалось отправить работу. Повторите попытку.');
-	}
-
-	return response.json();
-}

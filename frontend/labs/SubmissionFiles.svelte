@@ -5,14 +5,26 @@
 	import { formatSize, type CheckedMaterial } from './materials';
 
 	interface Props {
+		idPrefix?: string;
 		policy: UploadPolicy;
+		moveDestinations?: { id: string; title: string }[];
+		onMove?: (materialId: string, destinationId: string) => void;
 		materials: CheckedMaterial[];
 		disabled: boolean;
 		onAdd: (files: File[]) => void;
 		onRemove: (id: string) => void;
 	}
 
-	let { policy, materials, disabled, onAdd, onRemove }: Props = $props();
+	let {
+		idPrefix = 'labs',
+		policy,
+		materials,
+		disabled,
+		onAdd,
+		onRemove,
+		moveDestinations = [],
+		onMove
+	}: Props = $props();
 
 	let input: HTMLInputElement | undefined = $state();
 	let dragDepth = $state(0);
@@ -46,15 +58,15 @@
 	}
 </script>
 
-<section class="flex flex-col gap-3" aria-labelledby="labs-files-title">
-	<h2 id="labs-files-title" class="text-label">Материалы работы</h2>
-	<p id="labs-upload-hint" class="text-body-sm text-muted-foreground">
+<section class="flex flex-col gap-3" aria-labelledby={`${idPrefix}-files-title`}>
+	<h2 id={`${idPrefix}-files-title`} class="text-label">Материалы работы</h2>
+	<p id={`${idPrefix}-upload-hint`} class="text-body-sm text-muted-foreground">
 		{policy.types.map((type) => `${type.label} (${type.extensions.join(', ')})`).join(' · ')}. До {policy.maxFiles}
 		файлов, до {formatSize(policy.maxFileBytes)} на файл.
 	</p>
 
 	<input
-		id="labs-files"
+		id={`${idPrefix}-files`}
 		{accept}
 		bind:this={input}
 		class="hidden"
@@ -64,7 +76,7 @@
 		type="file"
 	/>
 	<button
-		aria-describedby="labs-upload-hint"
+		aria-describedby={`${idPrefix}-upload-hint`}
 		class={[
 			buttonVariants({ variant: 'outline' }),
 			'h-auto min-h-24 w-full flex-col gap-1 whitespace-normal rounded-xl border-dashed py-4 text-center',
@@ -100,6 +112,23 @@
 						<p class="text-caption text-muted-foreground">{formatSize(material.file.size)}</p>
 						{#if material.error}
 							<p class="text-caption text-destructive">{material.error}</p>
+						{/if}
+						{#if moveDestinations.length}
+							<select
+								aria-label={`Переместить ${material.file.name}`}
+								class="mt-1 max-w-full rounded border border-border bg-background p-1 text-caption"
+								{disabled}
+								value=""
+								onchange={(event) => {
+									onMove?.(material.id, event.currentTarget.value);
+									event.currentTarget.value = '';
+								}}
+							>
+								<option value="">Переместить файл</option>
+								{#each moveDestinations as destination (destination.id)}
+									<option value={destination.id}>{destination.title}</option>
+								{/each}
+							</select>
 						{/if}
 					</div>
 					<Button
