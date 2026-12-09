@@ -12,6 +12,42 @@ $tag = 'b13077'
 $archiveHash = '13F13DB5B118A6C82D5E5106F5C44FDAA870322802A0FADA96F02A9A8DA2B366'
 $sourceMarker = Join-Path $upstream $tag
 
+function Sync-FrontendPatch([string]$patchName) {
+    $relative = "frontend/$patchName"
+    $patch = Join-Path $PSScriptRoot $patchName
+    $gitOptions = @('-c', 'core.autocrlf=false', 'apply', '--directory=frontend/.upstream')
+
+    git @gitOptions --reverse --check $patch 2>$null
+    if (-not $LASTEXITCODE) { return }
+
+    git @gitOptions --check $patch 2>$null
+    if ($LASTEXITCODE) {
+        # An update can replace a patch that is already applied in the generated tree.
+        $oldPatch = Join-Path $upstream ".previous-$patchName"
+        try {
+            foreach ($revision in @(git log -8 --format=%H -- $relative)) {
+                $previous = git show "${revision}:$relative" 2>$null
+                if ($LASTEXITCODE) { continue }
+                [System.IO.File]::WriteAllText($oldPatch, ($previous -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+                git @gitOptions --reverse --check $oldPatch 2>$null
+                if ($LASTEXITCODE) { continue }
+                git @gitOptions --reverse $oldPatch
+                if ($LASTEXITCODE) { throw "Could not reverse the installed $patchName." }
+                git @gitOptions $patch
+                if (-not $LASTEXITCODE) { return }
+                git @gitOptions $oldPatch
+                if ($LASTEXITCODE) { throw "Could not restore the installed $patchName." }
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $oldPatch) { Remove-Item -LiteralPath $oldPatch }
+        }
+    }
+
+    git @gitOptions $patch
+    if ($LASTEXITCODE) { throw "Could not apply $patchName. Check the generated frontend/.upstream source." }
+}
+
 Push-Location $root
 try {
     if ($Action -eq 'setup' -and -not (Test-Path -LiteralPath $sourceMarker)) {
@@ -37,18 +73,13 @@ try {
     }
 
     foreach ($patchName in @('labready.patch', 'labs-drop.patch')) {
-        $patch = Join-Path $PSScriptRoot $patchName
-        git -c core.autocrlf=false apply --reverse --check --directory=frontend/.upstream $patch 2>$null
-        if ($LASTEXITCODE) {
-            git -c core.autocrlf=false apply --directory=frontend/.upstream $patch
-            if ($LASTEXITCODE) { throw "Could not apply $patchName." }
-        }
+        Sync-FrontendPatch $patchName
     }
 
     $labsRoute = Join-Path $chat 'src/routes/labs'
     New-Item -ItemType Directory -Force -Path $labsRoute | Out-Null
-    Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'labs') -File | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $labsRoute -Force
+    Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'labs') | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $labsRoute -Recurse -Force
     }
 
     Set-Location -LiteralPath $chat

@@ -7,7 +7,7 @@ diff --git a/ui/apps/chat/src/routes/+layout.svelte b/ui/apps/chat/src/routes/+l
  
 -	// Global drag-and-drop import (works on any route)
  	const dropImport = useDropImport();
-+	const isLabsPage = $derived(page.route.id === ROUTES.LABS);
++	const isLabsPage = $derived(page.route.id === ROUTES.LABS || page.route.id?.startsWith(`${ROUTES.LABS}/`));
 +
 +	function preventDropNavigation(event: DragEvent) {
 +		event.preventDefault();
