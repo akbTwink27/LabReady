@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 MAX_MANUAL_BYTES = 10 * 1024 * 1024
 CATALOG_FILE = Path(__file__).with_name("lab-criteria.json")
 editor_router = APIRouter(prefix="/api/labs", tags=["criteria"])

@@ -163,7 +163,7 @@
 				{/if}
 				<p class="text-caption text-muted-foreground wrap-anywhere">
 					Версия критериев {detail.criteriaVersionId}{#if detail.promptVersion}
-						· промпт {detail.promptVersion}{/if}{#if detail.model}
+						· {detail.model ? 'промпт' : 'версия проверки'} {detail.promptVersion}{/if}{#if detail.model}
 						· модель {detail.model}{/if}
 				</p>
 			</Card.Content>
@@ -210,6 +210,9 @@
 							{#if criterion.reference}<p class="text-caption text-muted-foreground">
 									{criterion.reference}
 								</p>{/if}
+							{#if criterion.assessmentMethod === 'sql_structure'}
+								<p class="text-caption text-muted-foreground">Разбор структуры SQL</p>
+							{/if}
 							<p>{criterion.explanation}</p>
 							{#if criterion.recommendation}<p>
 									<span class="font-medium">Что сделать</span> · {criterion.recommendation}

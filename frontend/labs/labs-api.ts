@@ -159,6 +159,7 @@ export interface Evidence {
 }
 
 export interface CriterionResult {
+	assessmentMethod?: 'sql_structure';
 	id: string;
 	title: string;
 	description?: string;

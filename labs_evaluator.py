@@ -8,6 +8,7 @@ import httpx
 from starlette.concurrency import run_in_threadpool
 
 from labs_documents import ExtractedDocument, Fragment, extract_document
+from labs_sql import analyze_sales_query, uses_sales_structure
 
 MAX_RESPONSE_TOKENS = 512
 MAX_CORRECTION_TOKENS = 128
@@ -335,6 +336,51 @@ def submission_verdict(criteria: list[dict]) -> tuple[str, str]:
     return "ready", "Все обязательные критерии выполнены."
 
 
+def assess_sales_structure(variant: dict, documents: list[ExtractedDocument], files_dir: Path) -> list[dict]:
+    selected = [document for document in documents if document.kind == "sql"]
+    unavailable = unreadable_materials(selected, ["sql"])
+    analysis = None
+    if unavailable is None and len(selected) == 1:
+        document, = selected
+        analysis = analyze_sales_query(files_dir / document.file_id, document)
+
+    if analysis is None:
+        unknown = unavailable or Assessment(
+            None,
+            "Разбор структуры не подтвердил результат запроса на демонстрационной схеме.",
+            "Проверьте вручную товар с продажами и товар без продаж.",
+            [],
+        )
+        assessments = {"keep-products": unknown, "count-sales": unknown}
+    else:
+        assessments = {
+            "keep-products": Assessment(
+                5 if analysis.keeps_products else 1,
+                "Запрос сохраняет все товары, включая товары без продаж."
+                if analysis.keeps_products
+                else "Внутреннее соединение исключает товары без продаж.",
+                "Исправления не требуются." if analysis.keeps_products
+                else "Сохраните таблицу товаров внешним соединением или подсчётом в подзапросе.",
+                analysis.evidence,
+            ),
+            "count-sales": Assessment(
+                5 if analysis.counts_sales else 1,
+                "Подсчёт возвращает число продаж, а для товара без продаж возвращает ноль."
+                if analysis.counts_sales
+                else "Запрос исключает товары без продаж."
+                if not analysis.keeps_products
+                else "Агрегат считает строку внешнего соединения, поэтому товар без продаж получает 1.",
+                "Исправления не требуются." if analysis.counts_sales
+                else "Учитывайте только строки продаж. Проверьте, что у товара без продаж результат 0.",
+                analysis.evidence,
+            ),
+        }
+    return [
+        {**result_for_criterion(criterion, assessments[criterion["id"]]), "assessmentMethod": "sql_structure"}
+        for criterion in variant["criteria"]
+    ]
+
+
 async def evaluate(
     client: httpx.AsyncClient,
     run: dict,
@@ -346,16 +392,22 @@ async def evaluate(
     documents = await run_in_threadpool(extract_submission, files_dir, state["files"])
 
     set_stage("grading")
-    grader = await LocalGrader.connect(client)
     rubric = run["rubric"]
     variant = rubric["variants"][state["variantId"]]
-    criteria = [
-        await assess_criterion(grader, rubric, variant, criterion, documents)
-        for criterion in variant["criteria"]
-    ]
+    if uses_sales_structure(run, state["variantId"]):
+        criteria = await run_in_threadpool(assess_sales_structure, variant, documents, files_dir)
+        model = ""
+    else:
+        grader = await LocalGrader.connect(client)
+        criteria = [
+            await assess_criterion(grader, rubric, variant, criterion, documents)
+            for criterion in variant["criteria"]
+        ]
+        model = PureWindowsPath(grader.model).name
+
     verdict, message = submission_verdict(criteria)
     return {
-        "model": PureWindowsPath(grader.model).name,
+        "model": model,
         "promptVersion": run["promptVersion"],
         "verdict": verdict,
         "message": message,
