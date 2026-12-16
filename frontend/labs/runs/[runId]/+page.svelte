@@ -121,6 +121,12 @@
 			aria-labelledby="labs-progress"
 		>
 			<h2 id="labs-progress" class="text-label">Ход проверки</h2>
+			{#if run.workingDirectory}
+				<p class="text-body-sm wrap-anywhere">Папка отчётов · {run.workingDirectory}</p>
+			{/if}
+			{#if run.submissions.some((item) => item.reportError)}
+				<p class="text-body-sm text-destructive">Не все отчёты записаны на диск. Подробности в карточках работ.</p>
+			{/if}
 			<p class="text-body-sm" aria-live="polite">
 				Обработано {processed(run.counts)} из {run.counts.total}. Завершено {run.counts.completed}.
 				Ошибок {run.counts.failed}.

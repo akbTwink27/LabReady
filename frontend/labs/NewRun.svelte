@@ -8,6 +8,7 @@
 	import { onMount, tick } from 'svelte';
 	import OptionPicker from './OptionPicker.svelte';
 	import SubmissionFiles from './SubmissionFiles.svelte';
+	import LocalRun from './LocalRun.svelte';
 	import {
 		LabsApiError,
 		FIXTURES,
@@ -43,6 +44,8 @@
 	} = $props();
 
 	let assignmentId = $state('');
+	let useCatalog = $state(false);
+	const localAvailable = $derived(catalog.windowsPaths && catalog.manualAssignment && !resume);
 	let criteriaVersionId = $state('');
 	let groups = $state.raw<DraftSubmission[]>([]);
 	let batch = $state(false);
@@ -137,6 +140,7 @@
 	});
 
 	onMount(() => {
+		useCatalog = !!preset?.assignmentId && preset.assignmentId !== 'manual';
 		const previous = resume ? readPendingRun() : null;
 		recovered = previous;
 		batch = !!previous?.batch && canBatch;
@@ -306,7 +310,18 @@
 	}
 </script>
 
-{#if !catalog.assignments.length}
+{#if localAvailable}
+	<div class="flex flex-wrap gap-2" role="group" aria-label="Источник задания">
+		<Button type="button" variant={useCatalog ? 'outline' : 'default'}
+			aria-pressed={!useCatalog} onclick={() => (useCatalog = false)}>По методичке</Button>
+		<Button type="button" variant={useCatalog ? 'default' : 'outline'}
+			aria-pressed={useCatalog} onclick={() => (useCatalog = true)}>Из каталога</Button>
+	</div>
+{/if}
+
+{#if localAvailable && !useCatalog && catalog.manualAssignment}
+	<LocalRun assignment={catalog.manualAssignment} maxSubmissions={maxSubmissions} />
+{:else if !catalog.assignments.length}
 	<p class="text-body-sm text-muted-foreground">Нет доступных лабораторных работ.</p>
 {:else}
 	<Card.Root>

@@ -131,6 +131,11 @@
 				{#if detail.status === 'completed'}
 					<p class="text-body-sm">Выполнено критериев: {passed} из {criteria.length}.</p>
 					{#if detail.message}<p class="text-body-sm wrap-anywhere">{detail.message}</p>{/if}
+					{#if detail.reportPath}
+						<p class="text-body-sm wrap-anywhere">Файл проверки · {detail.reportPath}</p>
+					{:else if detail.reportError}
+						<p class="text-body-sm text-destructive">{detail.reportError}</p>
+					{/if}
 					<div>
 						<Button
 							href={newRunHref({
@@ -217,6 +222,12 @@
 							{#if criterion.recommendation}<p>
 									<span class="font-medium">Что сделать</span> · {criterion.recommendation}
 								</p>{/if}
+							{#each criterion.manualReferences ?? (criterion.manualReference ? [criterion.manualReference] : []) as source}
+								<blockquote class="border-l-2 border-primary pl-3">
+									<p class="text-caption text-muted-foreground">Методичка · {sourceLocation(source)}</p>
+									<p class="whitespace-pre-wrap">{source.excerpt}</p>
+								</blockquote>
+							{/each}
 							{#each criterion.evidence as source}
 								<details class="min-w-0 rounded-lg bg-muted/50 p-2.5">
 									<summary class="cursor-pointer font-medium wrap-anywhere"

@@ -34,7 +34,26 @@ export interface Assignment {
 	}[];
 }
 
+export interface ManualVersion {
+	manualVersionId: string;
+	fileName: string;
+	createdAt: string;
+	warnings: { message: string; page?: number }[];
+}
+
+export interface LocalSubmission {
+	variantId: string;
+	paths: string[];
+}
+
 export interface Catalog {
+	windowsPaths?: boolean;
+	manualAssignment?: {
+		id: string;
+		criteriaVersionId: string;
+		manualVersions: ManualVersion[];
+		workExtensions: string[];
+	};
 	assignments: Assignment[];
 	upload: UploadPolicy;
 	fixturesEnabled: boolean;
@@ -116,6 +135,7 @@ export interface RunCounts {
 }
 
 export interface RunSummary {
+	workingDirectory?: string;
 	runId: string;
 	assignmentId: string;
 	assignmentTitle: string;
@@ -132,6 +152,8 @@ interface SubmissionFile {
 }
 
 export interface SubmissionSummary {
+	reportPath?: string;
+	reportError?: string;
 	submissionId: string;
 	index: number;
 	label: string | null;
@@ -159,6 +181,8 @@ export interface Evidence {
 }
 
 export interface CriterionResult {
+	manualReferences?: Evidence[];
+	manualReference?: Evidence;
 	assessmentMethod?: 'sql_structure';
 	id: string;
 	title: string;
@@ -173,6 +197,7 @@ export interface CriterionResult {
 }
 
 export interface SubmissionDetails extends SubmissionSummary {
+	workingDirectory?: string;
 	runId: string;
 	assignmentId: string;
 	assignmentTitle: string;
@@ -216,6 +241,59 @@ async function labsJson<T>(path: string, fallback: string, options: RequestInit)
 		);
 	}
 	return data as T;
+}
+
+function localPost<T>(route: string, signal: AbortSignal, path?: string) {
+	return labsJson<T>('/local/' + route, 'Не удалось прочитать путь Windows.', {
+		method: 'POST',
+		headers: { 'X-LabReady-Local': '1', 'Content-Type': 'application/json' },
+		body: path ? JSON.stringify({ path }) : undefined,
+		signal
+	});
+}
+
+export const choosePath = (kind: 'file' | 'folder', signal: AbortSignal) =>
+	localPost<{ path: string }>('choose?kind=' + kind, signal);
+
+export const previewWorks = (path: string, signal: AbortSignal) =>
+	localPost<{ submissions: LocalSubmission[] }>('preview', signal, path);
+
+export function uploadManual(source: string | File, signal: AbortSignal) {
+	if (typeof source === 'string') return localPost<ManualVersion>('manual', signal, source);
+	const body = new FormData();
+	body.append('manual', source);
+	return labsJson<ManualVersion>('/assignments/manual/manuals', 'Не удалось загрузить методичку.', {
+		method: 'POST', body, signal
+	});
+}
+
+export function submitLocalRun(
+	assignment: NonNullable<Catalog['manualAssignment']>,
+	manualVersionId: string,
+	workingDirectory: string,
+	groups: LocalSubmission[],
+	key: string,
+	signal: AbortSignal
+) {
+	const localFiles: Record<string, string> = {};
+	let next = 1;
+	const submissions = groups.map(({ variantId, paths }) => ({
+		variantId,
+		fileKeys: paths.map((path) => {
+			const name = 'file-' + next++;
+			localFiles[name] = path;
+			return name;
+		})
+	}));
+	const body = new FormData();
+	body.append('manifest', JSON.stringify({
+		assignmentId: assignment.id, criteriaVersionId: assignment.criteriaVersionId,
+		manualVersionId, workingDirectory: workingDirectory.trim() || undefined, submissions, localFiles
+	}));
+	return labsJson<AcceptedRun>('/runs', 'Не удалось принять работы.', {
+		method: 'POST', body, signal,
+		headers: { 'Idempotency-Key': key, 'X-LabReady-Local': '1' }
+	});
 }
 
 export const fetchCatalog = (signal: AbortSignal) =>
