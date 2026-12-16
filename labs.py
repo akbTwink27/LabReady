@@ -4,16 +4,17 @@ import os
 import shutil
 from collections import OrderedDict
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from functools import partial
 from hashlib import file_digest, sha256
 from pathlib import PurePath
 from tempfile import gettempdir
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import contextmanager_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -27,13 +28,16 @@ from labs_manuals import (
     list_manuals, load_manual, manual_rubric, save_manual,
 )
 from labs_runs import InsufficientSpace, RunConflict, RunNotFound
+from labs_windows import (
+    choose_path, input_errors, local_form, local_path, open_upload, prepare_output, preview, require_windows,
+)
 
 router = APIRouter(prefix="/api/labs")
 FIXTURES_ENABLED = os.getenv("LABREADY_DEV_FIXTURES") == "1"
 MAX_SUBMISSIONS = 30
 MAX_FILES = 4
 MAX_FILE_BYTES = 10 * 1024 * 1024
-MAX_MANIFEST_BYTES = 32 * 1024
+MAX_MANIFEST_BYTES = 256 * 1024
 MAX_FIXTURE_RUNS = 256
 
 UPLOAD_TYPES = [
@@ -53,6 +57,7 @@ FIXTURE_MESSAGES = {
 FIXTURE_RUNS: OrderedDict[str, tuple[str, dict[str, str]]] = OrderedDict()
 
 Identifier = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
+WindowsPath = Annotated[str, Field(min_length=1, max_length=1024)]
 VariantName = Annotated[str, StringConstraints(
     strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00-\x1f\x7f]+$",
 )]
@@ -72,6 +77,10 @@ class RunManifest(BaseModel):
     assignment_id: Identifier = Field(alias="assignmentId")
     criteria_version_id: Identifier = Field(alias="criteriaVersionId")
     manual_version_id: UUID | None = Field(default=None, alias="manualVersionId")
+    working_directory: WindowsPath | None = Field(default=None, alias="workingDirectory")
+    local_files: dict[Identifier, WindowsPath] = Field(
+        default_factory=dict, alias="localFiles", max_length=MAX_SUBMISSIONS * MAX_FILES,
+    )
     submissions: list[SubmissionManifest] = Field(min_length=1, max_length=MAX_SUBMISSIONS)
 
 
@@ -89,6 +98,7 @@ def assignments(request: Request) -> dict:
         for assignment in catalog:
             assignment["manualVersions"] = [v for v in versions if v["assignmentId"] == assignment["id"]]
         extra = {
+            "windowsPaths": os.name == "nt",
             "manualAssignment": {
                 "id": MANUAL_ASSIGNMENT, "title": MANUAL_TITLE, "criteriaVersionId": MANUAL_CRITERIA,
                 "manualVersions": [v for v in versions if v["assignmentId"] == MANUAL_ASSIGNMENT],
@@ -197,6 +207,29 @@ async def upload_form(
     finally:
         with CancelScope(shield=True):
             await form.close()
+
+
+class PathInput(BaseModel):
+    path: WindowsPath
+
+
+if not FIXTURES_ENABLED:
+    @router.post("/local/choose")
+    def choose_windows_path(request: Request, kind: Literal["file", "folder"]) -> dict:
+        require_windows(request)
+        return choose_path(kind)
+
+    @router.post("/local/preview")
+    def preview_windows_works(request: Request, source: PathInput) -> dict:
+        require_windows(request)
+        return preview(source.path, WORK_EXTENSIONS, MAX_SUBMISSIONS, MAX_FILES)
+
+    @router.post("/local/manual", status_code=201)
+    def upload_windows_manual(request: Request, source: PathInput) -> dict:
+        require_windows(request)
+        with ExitStack() as stack, input_errors():
+            upload = open_upload(stack, local_path(source.path), MANUAL_EXTENSIONS, MAX_MANUAL_BYTES)
+            return save_manual(request.app.state.run_store.manuals, MANUAL_ASSIGNMENT, MANUAL_CRITERIA, upload)
 
 
 @router.post("/assignments/{assignment_id}/manuals", status_code=201)
@@ -329,7 +362,7 @@ async def run_fixture(request: Request):
     try:
         async with upload_form(request) as form:
             manifest = read_manifest(form)
-            if manifest.manual_version_id is not None:
+            if manifest.manual_version_id is not None or manifest.local_files or manifest.working_directory:
                 raise HTTPException(422, "Проверка по методичке доступна в обычном режиме.")
             if len(manifest.submissions) != 1:
                 raise HTTPException(422, "Для тестового сценария добавьте одну сдачу.")
@@ -367,6 +400,22 @@ async def run_fixture(request: Request):
     return result
 
 
+@asynccontextmanager
+async def run_inputs(request: Request) -> AsyncIterator[tuple[RunManifest, FormData]]:
+    async with upload_form(request) as form:
+        manifest = read_manifest(form)
+        if manifest.local_files or manifest.working_directory:
+            require_windows(request)
+            if manifest.assignment_id != MANUAL_ASSIGNMENT or not manifest.manual_version_id:
+                raise HTTPException(422, "Для локальных файлов выберите проверку по методичке.")
+        if manifest.local_files:
+            inputs = local_form(form, manifest.local_files, WORK_EXTENSIONS, MAX_FILE_BYTES)
+            async with contextmanager_in_threadpool(inputs) as combined:
+                yield manifest, combined
+        else:
+            yield manifest, form
+
+
 async def create_run(request: Request):
     if "x-labready-test-scenario" in request.headers:
         raise HTTPException(400, "Тестовый сценарий доступен только в режиме разработки.")
@@ -374,8 +423,7 @@ async def create_run(request: Request):
     key = idempotency_key(request)
     store = request.app.state.run_store
     try:
-        async with upload_form(request) as form:
-            manifest = read_manifest(form)
+        async with run_inputs(request) as (manifest, form):
             if manifest.assignment_id == MANUAL_ASSIGNMENT:
                 if manifest.manual_version_id is None:
                     raise HTTPException(422, "Укажите manualVersionId для всего пакета.")
@@ -391,10 +439,14 @@ async def create_run(request: Request):
             }
             if manifest.manual_version_id is not None:
                 manual = await run_in_threadpool(load_manual, store.manuals, manifest.manual_version_id, rubric)
+                output = None
+                if manifest.working_directory:
+                    output = await run_in_threadpool(prepare_output, manifest.working_directory)
 
                 result = await store.submit(
                     key, rubric, MANUAL_PROMPT_VERSION, submissions,
                     manual=manual, system_prompt=manual_system_prompt(manual),
+                    working_directory=output,
                     preflight=partial(check_context, request.app.state.model_client),
                 )
             else:

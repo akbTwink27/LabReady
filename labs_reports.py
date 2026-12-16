@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID
 
+from labs_windows import local_path
+
 VERDICTS = {"ready": "Готово", "revise": "Доработать", "manual_review": "Нужна ручная проверка"}
 STATUSES = {"passed": "Выполнено", "failed": "Не выполнено", "manual_review": "Нужна ручная проверка"}
 
@@ -76,11 +78,13 @@ def render_report(run: dict, state: dict, result: dict) -> str:
 
 def export_report(root: Path, run: dict, state: dict, result: dict) -> str:
     name = safe_name(Path(run["manual"]["fileName"]).stem, 36)
-    base = root / "reports"
+    base = local_path(run["workingDirectory"]) if run.get("workingDirectory") else root / "reports"
     folder = base / f'Методичка {name} - {UUID(run["manualVersionId"])}'
     variant = safe_name(state["variantTitle"], 40)
     variant = re.sub(r"^вариант\b\s*", "", variant, flags=re.I) or variant
     path = folder / f'Проверка варианта {variant} - {UUID(state["submissionId"])}.txt'
+    if run.get("workingDirectory"):
+        local_path(str(path))  # Recheck the destination after restarting or retrying.
     if state["status"] != "completed" or not path.is_file():
         folder.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -94,4 +98,4 @@ def export_report(root: Path, run: dict, state: dict, result: dict) -> str:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-    return path.relative_to(root).as_posix()
+    return str(path) if run.get("workingDirectory") else path.relative_to(root).as_posix()

@@ -158,11 +158,12 @@ class RunStore:
     async def submit(
         self, key: str, rubric: dict, prompt_version: str, submissions: list[dict],
         *, manual: dict | None = None, system_prompt: str | None = None,
+        working_directory: str | None = None,
         preflight: Callable[[dict, Path], Awaitable[dict]] | None = None,
     ) -> dict:
         if manual is not None and (not system_prompt or preflight is None):
             raise ValueError("Manual grading requires a frozen prompt and context check.")
-        staging = self._prepare(key, rubric, prompt_version, submissions, manual, system_prompt)
+        staging = self._prepare(key, rubric, prompt_version, submissions, manual, system_prompt, working_directory)
         async with contextmanager_in_threadpool(staging) as (run, staged):
             if preflight is not None:
                 # Replays of accepted runs must work even when the model is offline.
@@ -175,7 +176,7 @@ class RunStore:
     @contextmanager
     def _prepare(
         self, key: str, rubric: dict, prompt_version: str, submissions: list[dict],
-        manual: dict | None, system_prompt: str | None,
+        manual: dict | None, system_prompt: str | None, working_directory: str | None,
     ) -> Iterator[tuple[dict, Path]]:
         total_bytes = sum(
             upload.size for submission in submissions for upload, _kind in submission["files"]
@@ -248,6 +249,9 @@ class RunStore:
             identity = [run["assignmentId"], run["criteriaVersionId"], fingerprint_parts]
             if manual is not None:
                 identity.append(run["manualVersionId"])
+            if working_directory:
+                run["workingDirectory"] = working_directory
+                identity.append(working_directory.casefold())
             run["fingerprint"] = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
             yield run, staged
 
@@ -280,7 +284,7 @@ class RunStore:
 
     @staticmethod
     def _manual_info(run: dict) -> dict:
-        return {key: run[key] for key in ("manualVersionId", "contextBudget") if key in run}
+        return {key: run[key] for key in ("manualVersionId", "contextBudget", "workingDirectory") if key in run}
 
     @staticmethod
     def _accepted(run: dict) -> dict:
