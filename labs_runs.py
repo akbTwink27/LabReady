@@ -4,6 +4,8 @@ import os
 import shutil
 from asyncio import Event, sleep
 from collections import deque
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -11,6 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from uuid import UUID, uuid4
 
+from fastapi.concurrency import contextmanager_in_threadpool
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
@@ -99,6 +102,7 @@ class RunStore:
 
     def __init__(self, data_dir: Path):
         self.directory = data_dir.resolve() / "runs"
+        self.manuals = data_dir.resolve() / "manuals"
         self._lock = Lock()
         self._runs: dict[str, dict] = {}
         self._keys: dict[str, tuple[str, str]] = {}
@@ -149,7 +153,28 @@ class RunStore:
                 if state["status"] == "queued":
                     self._pending.append((run["runId"], submission_id))
 
-    def submit(self, key: str, rubric: dict, prompt_version: str, submissions: list[dict]) -> dict:
+    async def submit(
+        self, key: str, rubric: dict, prompt_version: str, submissions: list[dict],
+        *, manual: dict | None = None, system_prompt: str | None = None,
+        preflight: Callable[[dict, Path], Awaitable[dict]] | None = None,
+    ) -> dict:
+        if manual is not None and (not system_prompt or preflight is None):
+            raise ValueError("Manual grading requires a frozen prompt and context check.")
+        staging = self._prepare(key, rubric, prompt_version, submissions, manual, system_prompt)
+        async with contextmanager_in_threadpool(staging) as (run, staged):
+            if preflight is not None:
+                # Replays of accepted runs must work even when the model is offline.
+                existing = await run_in_threadpool(self._find_replay, run)
+                if existing:
+                    return existing
+                run["contextBudget"] = await preflight(run, staged)
+            return await run_in_threadpool(self._publish, run, staged)
+
+    @contextmanager
+    def _prepare(
+        self, key: str, rubric: dict, prompt_version: str, submissions: list[dict],
+        manual: dict | None, system_prompt: str | None,
+    ) -> Iterator[tuple[dict, Path]]:
         total_bytes = sum(
             upload.size for submission in submissions for upload, _kind in submission["files"]
         )
@@ -169,6 +194,9 @@ class RunStore:
             "submissionIds": [],
             "submissionInputs": {},
         }
+        if manual is not None:
+            run.update(manualVersionId=manual["manualVersionId"], manual=manual, systemPrompt=system_prompt)
+            run["assignmentTitle"] = f'{run["assignmentTitle"]} · {manual["fileName"]}'
         fingerprint_parts = []
         with TemporaryDirectory(dir=self.directory, prefix=".upload-") as directory:
             staged = Path(directory) / "run"
@@ -215,29 +243,48 @@ class RunStore:
                     sorted((item["fileName"], item["sha256"]) for item in files),
                 ))
 
-            run["fingerprint"] = sha256(json.dumps([
-                run["assignmentId"], run["criteriaVersionId"], fingerprint_parts,
-            ], ensure_ascii=False).encode()).hexdigest()
-            write_json(staged / "run.json", run)
+            identity = [run["assignmentId"], run["criteriaVersionId"], fingerprint_parts]
+            if manual is not None:
+                identity.append(run["manualVersionId"])
+            run["fingerprint"] = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+            yield run, staged
 
-            with self._lock:
-                existing = self._keys.get(key)
-                if existing:
-                    fingerprint, previous_id = existing
-                    if fingerprint != run["fingerprint"]:
-                        raise RunConflict("Этот Idempotency-Key уже связан с другой сдачей.")
-                    return self._accepted(self._runs[previous_id])
+    def _publish(self, run: dict, staged: Path) -> dict:
+        write_json(staged / "run.json", run)
+        run_id = run["runId"]
+        with self._lock:
+            existing = self._replay(run)
+            if existing:
+                return existing
 
-                staged.rename(self.directory / run_id)
-                self._keys[key] = (run["fingerprint"], run_id)
-                self._runs[run_id] = run
-                self._pending.extend((run_id, sid) for sid in run["submissionIds"])
-                return self._accepted(run)
+            staged.rename(self.directory / run_id)
+            self._keys[run["idempotencyKey"]] = (run["fingerprint"], run_id)
+            self._runs[run_id] = run
+            self._pending.extend((run_id, sid) for sid in run["submissionIds"])
+            return self._accepted(run)
+
+    def _find_replay(self, run: dict) -> dict | None:
+        with self._lock:
+            return self._replay(run)
+
+    def _replay(self, run: dict) -> dict | None:
+        existing = self._keys.get(run["idempotencyKey"])
+        if existing is None:
+            return None
+        fingerprint, previous_id = existing
+        if fingerprint != run["fingerprint"]:
+            raise RunConflict("Этот Idempotency-Key уже связан с другой сдачей или методичкой.")
+        return self._accepted(self._runs[previous_id])
+
+    @staticmethod
+    def _manual_info(run: dict) -> dict:
+        return {key: run[key] for key in ("manualVersionId", "contextBudget") if key in run}
 
     @staticmethod
     def _accepted(run: dict) -> dict:
         return {
             "runId": run["runId"],
+            **RunStore._manual_info(run),
             "submissions": [
                 {"submissionId": sid, "index": index}
                 for index, sid in enumerate(run["submissionIds"])
@@ -309,6 +356,7 @@ class RunStore:
                 "variantId": state["variantId"],
                 "criteriaVersionId": run["criteriaVersionId"],
                 "promptVersion": run["promptVersion"],
+                **self._manual_info(run),
                 "attempt": state["attempt"],
             }
             validate_result(run, active, result)
@@ -387,6 +435,8 @@ class RunStore:
             for key in ("criteriaVersionId", "promptVersion"):
                 if result[key] != run[key]:
                     return None
+            if result.get("manualVersionId") != run.get("manualVersionId"):
+                return None
             validate_result(run, state, result)
             return result
         except FileNotFoundError:
@@ -397,11 +447,12 @@ class RunStore:
 
     @staticmethod
     def _public_run(run: dict) -> dict:
-        return {
+        public = {
             key: run[key] for key in (
                 "runId", "assignmentId", "assignmentTitle", "criteriaVersionId", "createdAt"
             )
         }
+        return {**public, **RunStore._manual_info(run)}
 
     @staticmethod
     def _public_state(state: dict) -> dict:

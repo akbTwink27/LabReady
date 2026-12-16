@@ -5,21 +5,27 @@ import shutil
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
+from functools import partial
 from hashlib import file_digest, sha256
 from pathlib import PurePath
 from tempfile import gettempdir
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from labs_catalog import PROMPT_VERSION, get_catalog, get_rubric
+from labs_catalog import MANUAL_PROMPT_VERSION, MAX_MANUAL_BYTES, PROMPT_VERSION, get_catalog, get_rubric
+from labs_evaluator import ContextOverflow, EvaluationUnavailable, check_context, manual_system_prompt
+from labs_manuals import (
+    MANUAL_ASSIGNMENT, MANUAL_CRITERIA, MANUAL_EXTENSIONS, MANUAL_TITLE, WORK_EXTENSIONS,
+    list_manuals, load_manual, manual_rubric, save_manual,
+)
 from labs_runs import InsufficientSpace, RunConflict, RunNotFound
 
 router = APIRouter(prefix="/api/labs")
@@ -47,12 +53,15 @@ FIXTURE_MESSAGES = {
 FIXTURE_RUNS: OrderedDict[str, tuple[str, dict[str, str]]] = OrderedDict()
 
 Identifier = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
+VariantName = Annotated[str, StringConstraints(
+    strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00-\x1f\x7f]+$",
+)]
 
 
 class SubmissionManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    variant_id: Identifier = Field(alias="variantId")
+    variant_id: VariantName = Field(alias="variantId")
     file_keys: list[Identifier] = Field(alias="fileKeys", max_length=MAX_SUBMISSIONS * MAX_FILES)
     label: str | None = Field(default=None, max_length=120)
 
@@ -62,6 +71,7 @@ class RunManifest(BaseModel):
 
     assignment_id: Identifier = Field(alias="assignmentId")
     criteria_version_id: Identifier = Field(alias="criteriaVersionId")
+    manual_version_id: UUID | None = Field(default=None, alias="manualVersionId")
     submissions: list[SubmissionManifest] = Field(min_length=1, max_length=MAX_SUBMISSIONS)
 
 
@@ -70,10 +80,25 @@ def request_limit(max_submissions: int) -> int:
 
 
 @router.get("/assignments")
-def assignments() -> dict:
+def assignments(request: Request) -> dict:
     max_submissions = 1 if FIXTURES_ENABLED else MAX_SUBMISSIONS
+    catalog = get_catalog()
+    extra = {}
+    if not FIXTURES_ENABLED:
+        versions = list_manuals(request.app.state.run_store.manuals)
+        for assignment in catalog:
+            assignment["manualVersions"] = [v for v in versions if v["assignmentId"] == assignment["id"]]
+        extra = {
+            "manualAssignment": {
+                "id": MANUAL_ASSIGNMENT, "title": MANUAL_TITLE, "criteriaVersionId": MANUAL_CRITERIA,
+                "manualVersions": [v for v in versions if v["assignmentId"] == MANUAL_ASSIGNMENT],
+                "workExtensions": WORK_EXTENSIONS,
+            },
+            "manualUpload": {"extensions": MANUAL_EXTENSIONS, "maxFileBytes": MAX_MANUAL_BYTES},
+        }
     return {
-        "assignments": get_catalog(),
+        "assignments": catalog,
+        **extra,
         "upload": {
             "maxFiles": MAX_FILES,
             "maxFileBytes": MAX_FILE_BYTES,
@@ -174,6 +199,39 @@ async def upload_form(
             await form.close()
 
 
+@router.post("/assignments/{assignment_id}/manuals", status_code=201)
+async def upload_manual(assignment_id: str, request: Request) -> dict:
+    if FIXTURES_ENABLED:
+        raise HTTPException(409, "Загрузка методичек доступна в обычном режиме.")
+    async with upload_form(
+        request, max_bytes=MAX_MANUAL_BYTES + 64 * 1024, max_files=1, max_fields=1,
+    ) as form:
+        upload = form.get("manual")
+        if (not isinstance(upload, UploadFile) or len(form.getlist("manual")) != 1
+                or set(form) - {"manual", "criteriaVersionId"}):
+            raise HTTPException(422, "Добавьте файл методички в поле manual.")
+        version = form.get("criteriaVersionId")
+        if assignment_id == MANUAL_ASSIGNMENT:
+            version = version if version is not None else MANUAL_CRITERIA
+            if version != MANUAL_CRITERIA:
+                raise HTTPException(422, "Выберите версию критериев проверки по методичке.")
+        else:
+            if version is None:
+                assignment = next((item for item in get_catalog() if item["id"] == assignment_id), None)
+                if assignment is None:
+                    raise HTTPException(404, "Лабораторная не найдена.")
+                version = assignment["criteriaVersions"][-1]["id"]
+            get_rubric(assignment_id, version, [])
+        try:
+            return await run_in_threadpool(
+                save_manual, request.app.state.run_store.manuals, assignment_id, version, upload,
+            )
+        except OSError as exc:
+            if disk_is_full(exc):
+                raise insufficient_space() from exc
+            raise
+
+
 def read_manifest(form: FormData) -> RunManifest:
     manifests = form.getlist("manifest")
     if len(manifests) != 1 or not isinstance(manifests[0], str):
@@ -198,6 +256,9 @@ def validate_submissions(form: FormData, manifest: RunManifest, rubric: dict) ->
     used_keys = set()
     submissions = []
     over_limit = False
+    manual_only = manifest.assignment_id == MANUAL_ASSIGNMENT
+    extensions = dict.fromkeys(WORK_EXTENSIONS, "report") if manual_only else EXTENSION_TYPES
+    required_types = [] if manual_only else UPLOAD_TYPES
 
     for index, submission in enumerate(manifest.submissions):
         if submission.variant_id not in rubric["variants"]:
@@ -220,7 +281,7 @@ def validate_submissions(form: FormData, manifest: RunManifest, rubric: dict) ->
 
             uploaded = parts[0]
             filename = uploaded.filename
-            kind = EXTENSION_TYPES.get(PurePath(filename).suffix.lower())
+            kind = extensions.get(PurePath(filename).suffix.lower())
             if kind is None:
                 issues.append(issue(f"Неподдерживаемый формат файла «{filename}».", index, key))
             elif not uploaded.size:
@@ -232,7 +293,9 @@ def validate_submissions(form: FormData, manifest: RunManifest, rubric: dict) ->
                 file_types.add(kind)
                 files.append((uploaded, kind))
 
-        for upload_type in UPLOAD_TYPES:
+        if manual_only and not files:
+            issues.append(issue("Добавьте материалы работы.", index))
+        for upload_type in required_types:
             if upload_type["required"] and upload_type["id"] not in file_types:
                 issues.append(issue(f"Добавьте обязательный файл «{upload_type['label']}».", index))
         submissions.append({
@@ -266,6 +329,8 @@ async def run_fixture(request: Request):
     try:
         async with upload_form(request) as form:
             manifest = read_manifest(form)
+            if manifest.manual_version_id is not None:
+                raise HTTPException(422, "Проверка по методичке доступна в обычном режиме.")
             if len(manifest.submissions) != 1:
                 raise HTTPException(422, "Для тестового сценария добавьте одну сдачу.")
             rubric = get_rubric(manifest.assignment_id, manifest.criteria_version_id, [])
@@ -311,17 +376,40 @@ async def create_run(request: Request):
     try:
         async with upload_form(request) as form:
             manifest = read_manifest(form)
-            rubric = get_rubric(manifest.assignment_id, manifest.criteria_version_id, [])
+            if manifest.assignment_id == MANUAL_ASSIGNMENT:
+                if manifest.manual_version_id is None:
+                    raise HTTPException(422, "Укажите manualVersionId для всего пакета.")
+                rubric = manual_rubric(
+                    manifest.criteria_version_id, [item.variant_id for item in manifest.submissions],
+                )
+            else:
+                rubric = get_rubric(manifest.assignment_id, manifest.criteria_version_id, [])
             submissions = validate_submissions(form, manifest, rubric)
             rubric["variants"] = {
                 variant_id: rubric["variants"][variant_id]
                 for variant_id in {submission["variantId"] for submission in submissions}
             }
-            result = await run_in_threadpool(store.submit, key, rubric, PROMPT_VERSION, submissions)
+            if manifest.manual_version_id is not None:
+                manual = await run_in_threadpool(load_manual, store.manuals, manifest.manual_version_id, rubric)
+
+                result = await store.submit(
+                    key, rubric, MANUAL_PROMPT_VERSION, submissions,
+                    manual=manual, system_prompt=manual_system_prompt(manual),
+                    preflight=partial(check_context, request.app.state.model_client),
+                )
+            else:
+                result = await store.submit(key, rubric, PROMPT_VERSION, submissions)
             store.work_available.set()
         return result
     except InvalidSubmission as exc:
         return exc.as_response()
+    except ContextOverflow as exc:
+        return JSONResponse({
+            "detail": str(exc), "code": "context_overflow", "issues": [issue(str(exc), exc.index)],
+            "contextBudget": exc.budget,
+        }, status_code=422)
+    except EvaluationUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except RunConflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except InsufficientSpace as exc:

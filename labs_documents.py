@@ -16,6 +16,7 @@ MAX_PDF_PAGES = 250
 MAX_XML_BYTES = 16 * 1024 * 1024
 MAX_PDF_STREAM_BYTES = 16 * 1024 * 1024
 MAX_FRAGMENT_CHARS = 1_600
+TEXT_EXTENSIONS = (".txt", ".md", ".py", ".cpp", ".c", ".h", ".cs", ".java", ".js", ".ts")
 
 WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -101,7 +102,9 @@ def split_fragment(text: str) -> Iterator[str]:
 def collect_fragments(document: ExtractedDocument, blocks: Iterable[DocumentBlock]) -> None:
     characters = 0
     for block in blocks:
-        for text in split_fragment(block.text.strip()):
+        # Preserve indentation in text source files, including Python blocks.
+        value = block.text.rstrip() if block.line is not None else block.text.strip()
+        for text in split_fragment(value):
             characters += len(text)
             if characters > MAX_DOCUMENT_CHARS or len(document.fragments) == MAX_DOCUMENT_FRAGMENTS:
                 document.issue("document_limit", "Часть текста превышает предел автоматического разбора.")
@@ -275,7 +278,7 @@ def extract_document(path: Path, file_id: str, file_name: str) -> ExtractedDocum
     extension = PurePath(file_name).suffix.lower()
     document = ExtractedDocument(file_id, file_name, "sql" if extension == ".sql" else "report", [], [])
     with path.open("rb") as file:
-        if extension in {".txt", ".sql"}:
+        if extension in TEXT_EXTENSIONS or extension == ".sql":
             try:
                 text = decode_plain_text(file.read())
             except (UnicodeError, ValueError):
