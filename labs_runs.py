@@ -16,6 +16,8 @@ from uuid import UUID, uuid4
 from fastapi.concurrency import contextmanager_in_threadpool
 from starlette.concurrency import run_in_threadpool
 
+from labs_reports import export_report
+
 logger = logging.getLogger(__name__)
 CHUNK_BYTES = 1024 * 1024
 VERDICTS = {"ready", "revise", "manual_review"}
@@ -146,8 +148,8 @@ class RunStore:
                     self._quarantine(run, submission_id, index)
                     continue
                 result = self._read_result(run, state)
-                if result and state["status"] != "completed":
-                    self._set_state(state, "completed", verdict=result["verdict"])
+                if result:
+                    self._finish(run, state, result)
                 elif not result and state["status"] in {"running", "completed"}:
                     self._set_state(state, "queued")
                 if state["status"] == "queued":
@@ -361,7 +363,22 @@ class RunStore:
             }
             validate_result(run, active, result)
             write_json(self._state_path(active).with_name("result.json"), result)
-            self._set_state(active, "completed", verdict=result["verdict"])
+            self._finish(run, active, result)
+
+    def _finish(self, run: dict, state: dict, result: dict) -> None:
+        # A failed export must never discard a saved grade or repeat inference.
+        before = (state.get("reportPath"), state.get("reportError"))
+        if "manualVersionId" in run:
+            try:
+                state["reportPath"] = export_report(self.directory.parent, run, state, result)
+                state.pop("reportError", None)
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.exception("Could not export report for %s", state["submissionId"])
+                state.pop("reportPath", None)
+                state["reportError"] = "Не удалось записать файл проверки. Повтор при следующем запуске сервера."
+        after = (state.get("reportPath"), state.get("reportError"))
+        if state["status"] != "completed" or before != after:
+            self._set_state(state, "completed", verdict=result["verdict"])
 
     def fail(self, run_id: str, submission_id: str, attempt: int, error: dict) -> None:
         with self._lock:
@@ -370,7 +387,7 @@ class RunStore:
                 return
             result = self._read_result(self._runs[run_id], active)
             if result is not None:
-                self._set_state(active, "completed", verdict=result["verdict"])
+                self._finish(self._runs[run_id], active, result)
             else:
                 self._set_state(active, "failed", error=error)
 
